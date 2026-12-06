@@ -995,7 +995,7 @@ mod test {
     #[test]
     #[ignore] // Ignored until I rework make_plan to use a_root / b_root.
     fn fuzz_action_plans() {
-        with_random_cgs(123, (1, 100), |_i, cg, _frontiers| {
+        with_random_cgs(123, (1, 100), 3, |_i, cg, _frontiers| {
             let mut subgraph = cg.graph.make_conflict_graph_between(&[], cg.version.as_ref());
             let plan = subgraph.make_plan();
             plan.simulate_plan(&cg.graph, &[]);
