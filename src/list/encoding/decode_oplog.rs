@@ -506,10 +506,8 @@ impl ListOpLog {
         // Total (unmerged) number of operations before this data is merged in.
         let len = self.len();
 
-        // We could regenerate the frontier, but this is much lazier.
         let doc_id = self.doc_id.clone();
-        let old_frontier = self.cg.version.clone();
-        let num_known_agents = self.cg.agent_assignment.client_data.len();
+        let checkpoint = self.cg.checkpoint();
         let ins_content_length = self.operation_ctx.ins_content.len();
         let del_content_length = self.operation_ctx.del_content.len();
 
@@ -517,89 +515,16 @@ impl ListOpLog {
 
         if result.is_err() {
             // Unwind changes back to len.
-            // This would be nicer with an RleVec iterator, but the iter implementation doesn't
-            // support iterating backwards.
             self.doc_id = doc_id;
-
-            while let Some(last) = self.cg.agent_assignment.client_with_lv.0.last_mut() {
-                debug_assert!(len <= last.end());
-                if len == last.end() { break; }
-                else {
-                    // Truncate!
-                    let KVPair(_, removed) = if len <= last.0 {
-                        // Drop entire entry
-                        self.cg.agent_assignment.client_with_lv.0.pop().unwrap()
-                    } else {
-                        last.truncate(len - last.0)
-                    };
-
-                    let client_data = &mut self.cg.agent_assignment.client_data[removed.agent as usize];
-                    client_data.lv_for_seq.remove_ctx(removed.seq_range, &());
-                }
-            }
+            self.cg.rollback(checkpoint);
 
             let num_operations = self.operations.end();
             if num_operations > len {
                 self.operations.remove_ctx((len..num_operations).into(), &self.operation_ctx);
             }
 
-            // Trim history
-            let hist_entries = &mut self.cg.graph.entries;
-            let history_length = hist_entries.end();
-            if history_length > len {
-                // We can't use entries.remove because HistoryEntry doesn't support SplitableSpan.
-                // And also because we need to update child_indexes.
-                let del_span_start = len;
-
-                let first_idx = hist_entries.find_index(len).unwrap();
-
-                let e = &mut hist_entries.0[first_idx];
-                let first_truncated_idx = if del_span_start > e.span.start {
-                    // The first entry just needs to be trimmed down.
-                    e.span.truncate_from(del_span_start);
-                    first_idx + 1
-                } else {
-                    first_idx
-                };
-
-                let mut idx = first_truncated_idx;
-
-                // Go through and unwind from idx.
-                while idx < hist_entries.num_entries() {
-                    // Cloning here is an ugly and kinda slow hack to work around the borrow
-                    // checker. But this whole case is rare anyway, so idk.
-                    let parents = hist_entries.0[idx].parents.clone();
-
-                    for p in parents {
-                        if p < len { // If p >= len, the target will be discarded anyway.
-                            let parent_entry = hist_entries.find_mut(p).unwrap().0;
-                            while let Some(&c_idx) = parent_entry.child_indexes.last() {
-                                if c_idx >= first_truncated_idx {
-                                    parent_entry.child_indexes.pop();
-                                } else { break; }
-                            }
-                        }
-                    }
-
-                    idx += 1;
-                }
-
-                self.cg.graph.entries.0.truncate(first_truncated_idx);
-
-                while let Some(&last_idx) = self.cg.graph.root_child_indexes.last() {
-                    if last_idx >= self.cg.graph.entries.num_entries() {
-                        self.cg.graph.root_child_indexes.pop();
-                    } else { break; }
-                }
-            }
-
-            // Remove excess agents
-            self.cg.agent_assignment.client_data.truncate(num_known_agents);
-
             self.operation_ctx.ins_content.truncate(ins_content_length);
             self.operation_ctx.del_content.truncate(del_content_length);
-
-            self.cg.version = old_frontier;
         }
 
         result

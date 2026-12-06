@@ -4,17 +4,100 @@ use crate::rle::{HasLength, MergableSpan, SplitableSpan};
 use crate::rle::zip::rle_zip;
 
 use uuid::Uuid;
-use crate::{AgentId, CausalGraph, LV};
+use crate::{AgentId, CausalGraph, Frontier, LV};
 use crate::causalgraph::*;
 use crate::causalgraph::agent_assignment::remote_ids::RemoteFrontier;
 use crate::causalgraph::agent_span::AgentSpan;
 use crate::causalgraph::entry::CGEntry;
 use crate::causalgraph::graph::GraphEntrySimple;
-use crate::rle::{RleSpanHelpers, RleVec};
+use crate::rle::{RleKeyedAndSplitable, RleSpanHelpers, RleVec};
+
+/// The state of a causal graph before a merge, so a failed merge can be undone with
+/// [CausalGraph::rollback]. Merges only append, so the length, version and agent count are enough.
+#[derive(Debug, Clone)]
+pub(crate) struct Checkpoint {
+    len: usize,
+    version: Frontier,
+    num_agents: usize,
+}
 
 impl CausalGraph {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            len: self.len(),
+            version: self.version.clone(),
+            num_agents: self.agent_assignment.client_data.len(),
+        }
+    }
+
+    /// Undoes everything appended since the checkpoint was taken: agent assignments, history
+    /// entries (and the child links pointing at them), new agents and the version.
+    pub(crate) fn rollback(&mut self, checkpoint: Checkpoint) {
+        let Checkpoint { len, version, num_agents } = checkpoint;
+
+        // This would be nicer with an RleVec iterator, but the iter implementation doesn't
+        // support iterating backwards.
+        while let Some(last) = self.agent_assignment.client_with_lv.0.last_mut() {
+            debug_assert!(len <= last.end());
+            if len == last.end() { break; }
+
+            let KVPair(_, removed) = if len <= last.0 {
+                // Drop the entire entry. The loop condition just saw it, so pop can't fail.
+                let Some(entry) = self.agent_assignment.client_with_lv.0.pop() else { break };
+                entry
+            } else {
+                last.truncate(len - last.0)
+            };
+
+            let client_data = &mut self.agent_assignment.client_data[removed.agent as usize];
+            client_data.lv_for_seq.remove_ctx(removed.seq_range, &());
+        }
+
+        let hist_entries = &mut self.graph.entries;
+        if hist_entries.end() > len {
+            // We can't use entries.remove because GraphEntryInternal doesn't support
+            // SplitableSpan. And also because we need to update child_indexes.
+            if let Ok(first_idx) = hist_entries.find_index(len) {
+                let e = &mut hist_entries.0[first_idx];
+                let first_truncated_idx = if len > e.span.start {
+                    // The first entry just needs to be trimmed down.
+                    e.span.truncate_from(len);
+                    first_idx + 1
+                } else {
+                    first_idx
+                };
+
+                // Unlink the removed entries from their (kept) parents.
+                for idx in first_truncated_idx..hist_entries.num_entries() {
+                    let parents = hist_entries.0[idx].parents.clone();
+                    for p in parents {
+                        if p >= len { continue; } // The target is discarded anyway.
+                        if let Some((parent_entry, _)) = hist_entries.find_mut(p) {
+                            while let Some(&c_idx) = parent_entry.child_indexes.last() {
+                                if c_idx >= first_truncated_idx {
+                                    parent_entry.child_indexes.pop();
+                                } else { break; }
+                            }
+                        }
+                    }
+                }
+
+                hist_entries.0.truncate(first_truncated_idx);
+            }
+
+            while let Some(&last_idx) = self.graph.root_child_indexes.last() {
+                if last_idx >= self.graph.entries.num_entries() {
+                    self.graph.root_child_indexes.pop();
+                } else { break; }
+            }
+        }
+
+        self.agent_assignment.client_data.truncate(num_agents);
+        self.version = version;
     }
 
     // There's a lot of methods in agent_assignment that we could wrap here. This is my one

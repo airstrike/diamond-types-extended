@@ -249,13 +249,19 @@ impl CausalGraph {
         self.merge_serialized_changes2(msg).map(|(range, _map)| range)
     }
     
+    /// Merges changes serialized by [serialize_changes_since](Self::serialize_changes_since). On
+    /// error, nothing is merged: the graph is rolled back to its state before the call.
     pub fn merge_serialized_changes2(&mut self, msg: &[u8]) -> Result<(DTRange, ReadMap), ParseError> {
         let mut read_map = ReadMap::new();
         let mut buf = BufParser(msg);
 
+        let checkpoint = self.checkpoint();
         let start = self.len();
         while !buf.is_empty() {
-            read_cg_entry_into_cg(&mut buf, true, self, &mut read_map)?;
+            if let Err(e) = read_cg_entry_into_cg(&mut buf, true, self, &mut read_map) {
+                self.rollback(checkpoint);
+                return Err(e);
+            }
         }
 
         Ok((
@@ -352,12 +358,16 @@ mod test {
                     for corrupted in [&inserted, &replaced] {
                         for dest in [&CausalGraph::new(), &prefix] {
                             let result = std::panic::catch_unwind(|| {
-                                dest.clone().merge_serialized_changes(corrupted)
+                                let mut cg = dest.clone();
+                                let r = cg.merge_serialized_changes(corrupted);
+                                (cg, r)
                             });
                             assert!(result.is_ok(), "merge_serialized_changes panicked at position {i} with byte {byte}: {corrupted:?}");
 
-                            if let Ok(Err(_)) = result {
+                            if let Ok((cg, Err(_))) = result {
                                 found_an_error_case = true;
+                                // A failed merge leaves the graph as it was.
+                                assert_eq!(format!("{cg:?}"), format!("{dest:?}"), "merge_serialized_changes did not roll back at position {i} with byte {byte}");
                             }
                         }
                     }

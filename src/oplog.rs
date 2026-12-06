@@ -10,9 +10,8 @@ use serde::{Serialize, Serializer};
 use crate::rle::{HasLength, SplitableSpanCtx};
 use crate::causalgraph::agent_assignment::remote_ids::RemoteVersion;
 use crate::{AgentId, CRDTKind, CreateValue, DTRange, DTValue, OpLog, LV, LVKey, Primitive, RegisterInfo, RegisterState, RegisterValue, ROOT_CRDT_ID, SerializedOps, SerializedOpsOwned, ValPair};
-use crate::encoding::bufparser::BufParser;
-use crate::encoding::cg_entry::{read_cg_entry_into_cg, write_cg_entry_iter};
-use crate::encoding::map::{ReadMap, WriteMap};
+use crate::encoding::cg_entry::write_cg_entry_iter;
+use crate::encoding::map::WriteMap;
 use crate::encoding::parseerror::ParseError;
 use crate::branch::btree_range_for_crdt;
 use crate::frontier::{is_sorted_iter_uniq, is_sorted_slice};
@@ -279,7 +278,8 @@ impl OpLog {
         }
 
         if let Some(last_op) = entry.ops.last() {
-            // The added operation must have a higher local version than the last version.
+            // The added operation must have a higher local version than the last version. Callers
+            // apply ops in version order (merge_ops sorts a peer's map ops first).
             assert!(last_op.0 < v);
         }
 
@@ -811,13 +811,15 @@ impl OpLog {
     }
 
     pub fn merge_ops(&mut self, changes: SerializedOps) -> Result<DTRange, ParseError> {
-        let mut read_map = ReadMap::new();
-
+        // Nothing is applied unless all of it is valid. The causal graph has to take the peer's
+        // entries before the structured ops can be resolved against it, so a failure after that
+        // point rolls the graph back to this checkpoint.
+        let checkpoint = self.cg.checkpoint();
         let old_end = self.cg.len();
 
-        let mut buf = BufParser(&changes.cg_changes);
-        while !buf.is_empty() {
-            read_cg_entry_into_cg(&mut buf, true, &mut self.cg, &mut read_map)?;
+        if let Err(e) = self.cg.merge_serialized_changes(&changes.cg_changes) {
+            self.cg.rollback(checkpoint);
+            return Err(e);
         }
 
         let new_end = self.cg.len();
@@ -828,19 +830,27 @@ impl OpLog {
         // and only append new changes.
         if new_range.is_empty() { return Ok(new_range); }
 
-        // Nothing below may panic on a peer's input, so check it all before applying any of it.
-        // (If this fails, the causal graph keeps the entries merged above.)
-        self.validate_remote_ops(new_range,
+        // Nothing below may fail or panic on a peer's input, so check it all before applying any
+        // of it.
+        if let Err(e) = self.validate_remote_ops(new_range,
             changes.map_ops.iter().map(|(crdt, rv, _, val)| (*crdt, *rv, val)),
-            &changes.text_ops, &changes.text_context, &changes.set_ops)?;
+            &changes.text_ops, &changes.text_context, &changes.set_ops) {
+            self.cg.rollback(checkpoint);
+            return Err(e);
+        }
 
+        let mut map_ops = Vec::with_capacity(changes.map_ops.len());
         for (crdt_r_name, rv, key, val) in changes.map_ops {
             let lv = self.cg.agent_assignment.remote_to_local_version(rv);
             if new_range.contains(lv) {
-                let crdt_id = self.remote_to_crdt_name(crdt_r_name);
-                // dbg!(crdt_id, lv, key, val);
-                self.remote_map_set(crdt_id, lv, key, val);
+                map_ops.push((lv, self.remote_to_crdt_name(crdt_r_name), key, val));
             }
+        }
+        // Apply map ops in version order (a topological order), whatever order the peer sent
+        // them in. remote_map_set requires it.
+        map_ops.sort_by_key(|op| op.0);
+        for (lv, crdt_id, key, val) in map_ops {
+            self.remote_map_set(crdt_id, lv, key, val);
         }
 
         for (crdt_r_name, rv, op_metrics) in changes.text_ops {
@@ -940,13 +950,15 @@ impl OpLog {
 
     /// Merge ops from an owned serialized ops struct (for cross-thread communication)
     pub fn merge_ops_owned(&mut self, changes: SerializedOpsOwned) -> Result<DTRange, ParseError> {
-        let mut read_map = ReadMap::new();
-
+        // Nothing is applied unless all of it is valid. The causal graph has to take the peer's
+        // entries before the structured ops can be resolved against it, so a failure after that
+        // point rolls the graph back to this checkpoint.
+        let checkpoint = self.cg.checkpoint();
         let old_end = self.cg.len();
 
-        let mut buf = BufParser(&changes.cg_changes);
-        while !buf.is_empty() {
-            read_cg_entry_into_cg(&mut buf, true, &mut self.cg, &mut read_map)?;
+        if let Err(e) = self.cg.merge_serialized_changes(&changes.cg_changes) {
+            self.cg.rollback(checkpoint);
+            return Err(e);
         }
 
         let new_end = self.cg.len();
@@ -954,18 +966,27 @@ impl OpLog {
 
         if new_range.is_empty() { return Ok(new_range); }
 
-        // Nothing below may panic on a peer's input, so check it all before applying any of it.
-        // (If this fails, the causal graph keeps the entries merged above.)
-        self.validate_remote_ops(new_range,
+        // Nothing below may fail or panic on a peer's input, so check it all before applying any
+        // of it.
+        if let Err(e) = self.validate_remote_ops(new_range,
             changes.map_ops.iter().map(|(crdt, rv, _, val)| (*crdt, *rv, val)),
-            &changes.text_ops, &changes.text_context, &changes.set_ops)?;
+            &changes.text_ops, &changes.text_context, &changes.set_ops) {
+            self.cg.rollback(checkpoint);
+            return Err(e);
+        }
 
+        let mut map_ops = Vec::with_capacity(changes.map_ops.len());
         for (crdt_r_name, rv, key, val) in changes.map_ops {
             let lv = self.cg.agent_assignment.remote_to_local_version(rv);
             if new_range.contains(lv) {
-                let crdt_id = self.remote_to_crdt_name(crdt_r_name);
-                self.remote_map_set(crdt_id, lv, &key, val);
+                map_ops.push((lv, self.remote_to_crdt_name(crdt_r_name), key, val));
             }
+        }
+        // Apply map ops in version order (a topological order), whatever order the peer sent
+        // them in. remote_map_set requires it.
+        map_ops.sort_by_key(|op| op.0);
+        for (lv, crdt_id, key, val) in map_ops {
+            self.remote_map_set(crdt_id, lv, &key, val);
         }
 
         for (crdt_r_name, rv, op_metrics) in changes.text_ops {
@@ -2787,5 +2808,55 @@ mod tests {
             let result = std::panic::catch_unwind(move || OpLog::new().merge_ops_owned(case));
             assert!(matches!(result, Ok(Err(_))), "{name}: expected a ParseError, got {result:?}");
         }
+    }
+
+    #[test]
+    fn merge_ops_accepts_map_ops_out_of_order() {
+        // Map ops for one key must be applied in version order. A peer may send them in any
+        // order; the result must match receiving them in order, and must not panic.
+        let mut source = OpLog::new();
+        let a = source.cg.get_or_create_agent_id(Uuid::from_u128(0xA));
+        for i in 0..4 {
+            source.local_map_set(a, ROOT_CRDT_ID, "k", CreateValue::Primitive(Primitive::I64(i)));
+        }
+        let child = source.local_map_set(a, ROOT_CRDT_ID, "child", CreateValue::NewCRDT(CRDTKind::Map));
+        source.local_map_set(a, child, "x", CreateValue::Primitive(Primitive::I64(10)));
+        source.local_map_set(a, ROOT_CRDT_ID, "child", CreateValue::Primitive(Primitive::I64(11)));
+
+        let in_order: SerializedOpsOwned = source.ops_since(&[]).into();
+        let mut reversed = in_order.clone();
+        reversed.map_ops.reverse();
+
+        let mut expected = OpLog::new();
+        expected.merge_ops_owned(in_order).unwrap();
+
+        let result = std::panic::catch_unwind(move || {
+            let mut dest = OpLog::new();
+            dest.merge_ops_owned(reversed).map(|_| dest)
+        });
+        let dest = result.expect("merge_ops panicked on out-of-order map ops").unwrap();
+        assert_eq!(dest.checkout(), expected.checkout());
+        assert_eq!(dest.checkout(), source.checkout());
+    }
+
+    #[test]
+    fn failed_merge_ops_leaves_oplog_unchanged() {
+        // The causal graph changes are valid, but a structured op is not. The whole merge must be
+        // rejected, including the causal graph entries.
+        let source = two_agent_oplog();
+        let mut ops: SerializedOpsOwned = source.ops_since(&[]).into();
+        ops.map_ops[0].1 = RemoteVersion(Uuid::from_u128(0xDEAD), 0);
+
+        let mut dest = OpLog::new();
+        let agent = dest.cg.get_or_create_agent_id(Uuid::from_u128(0xC));
+        dest.local_map_set(agent, ROOT_CRDT_ID, "mine", CreateValue::Primitive(Primitive::I64(1)));
+        let before = format!("{:?}", dest);
+
+        assert!(dest.merge_ops_owned(ops).is_err());
+        assert_eq!(format!("{:?}", dest), before);
+
+        // And the oplog still works afterwards.
+        dest.merge_ops(source.ops_since(&[])).unwrap();
+        assert_eq!(dest.checkout().get("content"), source.checkout().get("content"));
     }
 }
