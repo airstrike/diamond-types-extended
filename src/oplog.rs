@@ -730,6 +730,86 @@ impl OpLog {
     }
 
 
+    /// Checks the structured part of a peer's ops before any of it is applied: every remote version
+    /// must resolve against the causal graph (which already holds the peer's cg_changes), text and
+    /// set ops must target a text or set CRDT, and text content must be a valid range of UTF-8 in
+    /// the op context whose length matches the op.
+    fn validate_remote_ops<'c>(
+        &self,
+        new_range: DTRange,
+        map_ops: impl Iterator<Item = (RemoteVersion, RemoteVersion, &'c CreateValue)>,
+        text_ops: &[(RemoteVersion, RemoteVersion, ListOpMetrics)],
+        text_context: &ListOperationCtx,
+        set_ops: &[(RemoteVersion, RemoteVersion, SerializedSetOp<Primitive>)],
+    ) -> Result<(), ParseError> {
+        let aa = &self.cg.agent_assignment;
+        let resolve = |rv: RemoteVersion| {
+            aa.try_remote_to_local_version(rv).map_err(ParseError::InvalidRemoteID)
+        };
+        let resolve_crdt = |rv: RemoteVersion| {
+            if rv.0.is_nil() { Ok(ROOT_CRDT_ID) } else { resolve(rv) }
+        };
+
+        // CRDTs created by map ops in this batch. Map ops are applied before text and set ops.
+        let mut new_texts = BTreeSet::new();
+        let mut new_sets = BTreeSet::new();
+        for (crdt, rv, value) in map_ops {
+            resolve_crdt(crdt)?;
+            let lv = resolve(rv)?;
+            if new_range.contains(lv) {
+                match value {
+                    CreateValue::NewCRDT(CRDTKind::Text) => { new_texts.insert(lv); }
+                    CreateValue::NewCRDT(CRDTKind::Set) => { new_sets.insert(lv); }
+                    _ => {}
+                }
+            }
+        }
+
+        if !text_ops.is_empty() {
+            // get_str reads the context with from_utf8_unchecked, so it must be valid UTF-8.
+            std::str::from_utf8(&text_context.ins_content).map_err(|_| ParseError::InvalidUTF8)?;
+            std::str::from_utf8(&text_context.del_content).map_err(|_| ParseError::InvalidUTF8)?;
+        }
+        for (crdt, rv, op) in text_ops {
+            let crdt = resolve_crdt(*crdt)?;
+            if !self.texts.contains_key(&crdt) && !new_texts.contains(&crdt) {
+                return Err(ParseError::GenericInvalidData);
+            }
+
+            let span = op.loc.span;
+            if span.start >= span.end { return Err(ParseError::InvalidLength); }
+            let len = span.end - span.start;
+            usize::try_from(rv.1).ok()
+                .and_then(|seq| seq.checked_add(len))
+                .ok_or(ParseError::InvalidLength)?;
+
+            if let Some(pos) = op.content_pos {
+                let bytes = match op.kind {
+                    ListOpKind::Ins => &text_context.ins_content,
+                    ListOpKind::Del => &text_context.del_content,
+                };
+                // Validated as UTF-8 above.
+                let all = std::str::from_utf8(bytes).map_err(|_| ParseError::InvalidUTF8)?;
+                if pos.start > pos.end { return Err(ParseError::InvalidLength); }
+                let content = all.get(pos.start..pos.end).ok_or(ParseError::InvalidContent)?;
+                if content.chars().count() != len { return Err(ParseError::InvalidContent); }
+            }
+        }
+
+        for (crdt, rv, op) in set_ops {
+            let crdt = resolve_crdt(*crdt)?;
+            let lv = resolve(*rv)?;
+            if new_range.contains(lv) && !self.sets.contains_key(&crdt) && !new_sets.contains(&crdt) {
+                return Err(ParseError::GenericInvalidData);
+            }
+            if let SerializedSetOp::Remove { tags, .. } = op {
+                for tag in tags { resolve(*tag)?; }
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn merge_ops(&mut self, changes: SerializedOps) -> Result<DTRange, ParseError> {
         let mut read_map = ReadMap::new();
 
@@ -747,6 +827,12 @@ impl OpLog {
         // contain all of the new changes, or have some subset of them. We need to respect that in the code below
         // and only append new changes.
         if new_range.is_empty() { return Ok(new_range); }
+
+        // Nothing below may panic on a peer's input, so check it all before applying any of it.
+        // (If this fails, the causal graph keeps the entries merged above.)
+        self.validate_remote_ops(new_range,
+            changes.map_ops.iter().map(|(crdt, rv, _, val)| (*crdt, *rv, val)),
+            &changes.text_ops, &changes.text_context, &changes.set_ops)?;
 
         for (crdt_r_name, rv, key, val) in changes.map_ops {
             let lv = self.cg.agent_assignment.remote_to_local_version(rv);
@@ -868,6 +954,12 @@ impl OpLog {
 
         if new_range.is_empty() { return Ok(new_range); }
 
+        // Nothing below may panic on a peer's input, so check it all before applying any of it.
+        // (If this fails, the causal graph keeps the entries merged above.)
+        self.validate_remote_ops(new_range,
+            changes.map_ops.iter().map(|(crdt, rv, _, val)| (*crdt, *rv, val)),
+            &changes.text_ops, &changes.text_context, &changes.set_ops)?;
+
         for (crdt_r_name, rv, key, val) in changes.map_ops {
             let lv = self.cg.agent_assignment.remote_to_local_version(rv);
             if new_range.contains(lv) {
@@ -979,7 +1071,9 @@ impl OpLog {
 mod tests {
     use uuid::Uuid;
     use crate::{CRDTKind, CreateValue, Frontier, OpLog, Primitive, ROOT_CRDT_ID, SerializedOpsOwned};
+    use crate::causalgraph::agent_assignment::remote_ids::RemoteVersion;
     use crate::list::operation::TextOperation;
+    use crate::set::SerializedSetOp;
 
     #[test]
     fn smoke() {
@@ -2587,5 +2681,111 @@ mod tests {
         let line = r#"{"loc":{"start":0,"end":8,"fwd":true},"kind":"Ins","content_pos":[0,8]}"#;
         let _x: ListOpMetrics = serde_json::from_str(&line).unwrap();
 
+    }
+
+    /// An oplog with two agents editing concurrently: map sets, text inserts and deletes and set
+    /// adds and removes, merged together.
+    fn two_agent_oplog() -> OpLog {
+        let mut a = OpLog::new();
+        let agent_a = a.cg.get_or_create_agent_id(Uuid::from_u128(0xA));
+        let text = a.local_map_set(agent_a, ROOT_CRDT_ID, "content", CreateValue::NewCRDT(CRDTKind::Text));
+        let set = a.local_map_set(agent_a, ROOT_CRDT_ID, "tags", CreateValue::NewCRDT(CRDTKind::Set));
+        a.local_text_op(agent_a, text, TextOperation::new_insert(0, "hello"));
+
+        let mut b = OpLog::new();
+        b.merge_ops(a.ops_since(&[])).unwrap();
+        let agent_b = b.cg.get_or_create_agent_id(Uuid::from_u128(0xB));
+        b.local_text_op(agent_b, text, TextOperation::new_insert(5, " world"));
+        b.local_set_add(agent_b, set, Primitive::I64(1));
+        b.local_map_set(agent_b, ROOT_CRDT_ID, "n", CreateValue::Primitive(Primitive::I64(2)));
+
+        a.local_text_op(agent_a, text, TextOperation::new_delete(0..2));
+        a.local_set_add(agent_a, set, Primitive::I64(3));
+        a.local_set_remove(agent_a, set, Primitive::I64(3));
+
+        a.merge_ops(b.ops_since(&[])).unwrap();
+        a.local_text_op(agent_a, text, TextOperation::new_insert(1, "!"));
+        a
+    }
+
+    #[test]
+    fn merge_ops_corrupted_cg_changes_return_error_instead_of_panicking() {
+        // A peer's cg_changes bytes come from the network, so merge_ops must return a ParseError
+        // for malformed bytes rather than panic.
+        let source = two_agent_oplog();
+        let ops: SerializedOpsOwned = source.ops_since(&[]).into();
+        let good_bytes = ops.cg_changes.clone();
+
+        let mut found_an_error_case = false;
+        for i in 0..=good_bytes.len() {
+            for &byte in &[0u8, 1, 2, 3, 4, 5, 0x7f, 0x80, 0xff] {
+                let mut inserted = good_bytes.clone();
+                inserted.splice(i..i, [byte]);
+                let mut replaced = good_bytes.clone();
+                if i < replaced.len() { replaced[i] = byte; }
+
+                for corrupted in [inserted, replaced] {
+                    let mut ops = ops.clone();
+                    ops.cg_changes = corrupted;
+                    let result = std::panic::catch_unwind(move || {
+                        let mut dest = OpLog::new();
+                        dest.merge_ops_owned(ops)
+                    });
+                    assert!(result.is_ok(), "merge_ops panicked on cg_changes corrupted at position {i} with byte {byte}");
+
+                    if let Ok(Err(_)) = result {
+                        found_an_error_case = true;
+                    }
+                }
+            }
+        }
+
+        assert!(found_an_error_case);
+    }
+
+    #[test]
+    fn merge_ops_invalid_structured_ops_return_error_instead_of_panicking() {
+        // The structured half of SerializedOps also comes from a peer. Versions it names must be
+        // in the causal graph, and text content must be in range, on char boundaries and UTF-8.
+        let source = two_agent_oplog();
+        let ops: SerializedOpsOwned = source.ops_since(&[]).into();
+        let unknown = RemoteVersion(Uuid::from_u128(0xDEAD), 0);
+
+        let mut cases: Vec<(&str, SerializedOpsOwned)> = vec![];
+
+        let mut o = ops.clone();
+        o.map_ops[0].1 = unknown;
+        cases.push(("map op with unknown version", o));
+
+        let mut o = ops.clone();
+        o.text_ops[0].0 = unknown;
+        cases.push(("text op on unknown crdt", o));
+
+        let mut o = ops.clone();
+        o.text_ops[0].0 = o.map_ops.iter().find(|m| matches!(m.3, CreateValue::Primitive(_))).unwrap().1;
+        cases.push(("text op on a non-text crdt", o));
+
+        let mut o = ops.clone();
+        let pos = o.text_ops.iter_mut().find_map(|t| t.2.content_pos.as_mut()).unwrap();
+        pos.end += 1000;
+        cases.push(("text content past the end of the context", o));
+
+        let mut o = ops.clone();
+        o.text_context.ins_content = vec![0xff; o.text_context.ins_content.len()];
+        cases.push(("text context not UTF-8", o));
+
+        let mut o = ops.clone();
+        let set_op = o.set_ops.iter_mut().find(|s| matches!(s.2, SerializedSetOp::Remove { .. })).unwrap();
+        if let SerializedSetOp::Remove { tags, .. } = &mut set_op.2 { tags.push(unknown); }
+        cases.push(("set remove with unknown tag", o));
+
+        let mut o = ops.clone();
+        o.set_ops[0].1 = unknown;
+        cases.push(("set op with unknown version", o));
+
+        for (name, case) in cases {
+            let result = std::panic::catch_unwind(move || OpLog::new().merge_ops_owned(case));
+            assert!(matches!(result, Ok(Err(_))), "{name}: expected a ParseError, got {result:?}");
+        }
     }
 }

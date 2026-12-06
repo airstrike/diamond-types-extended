@@ -10,7 +10,6 @@ use crate::encoding::map::{ReadMap, WriteMap};
 use crate::encoding::parseerror::ParseError;
 use crate::encoding::tools::ExtendFromSlice;
 use crate::encoding::varint::*;
-use crate::frontier::sort_frontier;
 
 pub(crate) fn write_parents_raw<R: ExtendFromSlice>(result: &mut R, parents: &[LV], next_output_time: LV, persist: bool, write_map: &mut WriteMap, aa: &AgentAssignment) {
     // println!("Write parents {:?} next_output_time {next_output_time}", parents);
@@ -117,7 +116,11 @@ pub(crate) fn read_parents_raw(reader: &mut BufParser, persist: bool, aa: &mut A
             let diff = n;
             // Local parents (parents inside this chunk of data) are stored using their local (file)
             // time offset.
-            let file_time = next_time - diff;
+            if diff == 0 {
+                // Parents must be in the past.
+                return Err(ParseError::InvalidLength);
+            }
+            let file_time = next_time.checked_sub(diff).ok_or(ParseError::InvalidLength)?;
             let (entry, offset) = read_map.txn_map.find_with_offset(file_time)
                 .ok_or(ParseError::GenericInvalidData)?;
             entry.1.at_offset(offset)
@@ -140,7 +143,7 @@ pub(crate) fn read_parents_raw(reader: &mut BufParser, persist: bool, aa: &mut A
                 n => {
                     // n references a mapped agent.
                     let mapped_agent = n - 2;
-                    read_map.agent_map[mapped_agent].0
+                    read_map.agent_map.get(mapped_agent).ok_or(ParseError::InvalidLength)?.0
                 }
             };
 
@@ -158,8 +161,14 @@ pub(crate) fn read_parents_raw(reader: &mut BufParser, persist: bool, aa: &mut A
     // The parents list could legitimately end up out of order due to foreign items being imported
     // in a different order from the original local order.
     //
-    // This is fine - we can just re-sort.
-    sort_frontier(&mut parents);
+    // This is fine - we can just re-sort. (Sort directly rather than via sort_frontier, whose
+    // sortedness check debug-asserts that the input has no duplicates.)
+    parents.sort_unstable();
+
+    // A frontier names each version at most once.
+    if parents.windows(2).any(|w| w[0] == w[1]) {
+        return Err(ParseError::GenericInvalidData);
+    }
 
     Ok(Frontier(parents))
 }

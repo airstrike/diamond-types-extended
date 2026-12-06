@@ -114,11 +114,13 @@ fn read_cg_aa(reader: &mut BufParser, persist: bool, aa: &mut AgentAssignment, a
         }
         (agent, 0, idx)
     } else {
-        let entry = agent_map[mapped_agent];
+        let entry = *agent_map.get(mapped_agent).ok_or(ParseError::InvalidLength)?;
         (entry.0, entry.1, mapped_agent)
     };
 
     let len = reader.next_usize()?;
+    // Every entry assigns at least one version.
+    if len == 0 { return Err(ParseError::InvalidLength); }
 
     let jump = if has_jump {
         reader.next_zigzag_isize()?
@@ -126,7 +128,7 @@ fn read_cg_aa(reader: &mut BufParser, persist: bool, aa: &mut AgentAssignment, a
 
     let start = isize_try_add(last_seq, jump)
         .ok_or(ParseError::GenericInvalidData)?;
-    let end = start + len;
+    let end = start.checked_add(len).ok_or(ParseError::InvalidLength)?;
 
     if persist {
         agent_map[idx].1 = end;
@@ -160,6 +162,15 @@ fn read_raw(reader: &mut BufParser, persist: bool, aa: &mut AgentAssignment, nex
     Ok((parents, span))
 }
 
+/// Parents read from the wire must form a valid frontier: no parent may be an ancestor of another.
+/// The graph assumes this when it links the new entry to its parents.
+fn check_parents_are_frontier(cg: &CausalGraph, parents: &Frontier) -> Result<(), ParseError> {
+    if parents.len() >= 2 && cg.graph.find_dominators(parents.as_ref()) != *parents {
+        return Err(ParseError::GenericInvalidData);
+    }
+    Ok(())
+}
+
 /// Read a CG entry and save it in the causal graph.
 ///
 /// On success, returns the new CG entry read. Note: the new entry's contents might not be
@@ -167,6 +178,7 @@ fn read_raw(reader: &mut BufParser, persist: bool, aa: &mut AgentAssignment, nex
 pub(crate) fn read_cg_entry_into_cg_nonoverlapping(reader: &mut BufParser, persist: bool, cg: &mut CausalGraph, read_map: &mut ReadMap) -> Result<CGEntry, ParseError> {
     let next_file_time = read_map.len();
     let (parents, span) = read_raw(reader, persist, &mut cg.agent_assignment, next_file_time, read_map)?;
+    check_parents_are_frontier(cg, &parents)?;
     let merged_span = cg.merge_and_assign_nonoverlapping(parents.as_ref(), span);
 
     if persist {
@@ -183,6 +195,7 @@ pub(crate) fn read_cg_entry_into_cg_nonoverlapping(reader: &mut BufParser, persi
 pub(crate) fn read_cg_entry_into_cg(reader: &mut BufParser, persist: bool, cg: &mut CausalGraph, read_map: &mut ReadMap) -> Result<DTRange, ParseError> {
     let mut next_file_lv = read_map.len();
     let (parents, span) = read_raw(reader, persist, &mut cg.agent_assignment, next_file_lv, read_map)?;
+    check_parents_are_frontier(cg, &parents)?;
     // dbg!((&parents, span));
 
     // Save it into the causal graph, and update
@@ -293,5 +306,65 @@ mod test {
         cg2.get_or_create_agent_id(Uuid::from_u128(0xB));
         cg2.get_or_create_agent_id(Uuid::from_u128(0xA));
         check_merges_into_subset(cg2, &cg);
+    }
+
+    /// A causal graph with three agents, concurrent branches and a merge, so serialized changes
+    /// contain unknown agents, known (mapped) agents, seq jumps, and local and foreign parents.
+    fn branchy_cg() -> CausalGraph {
+        let mut cg = CausalGraph::new();
+        let a = cg.get_or_create_agent_id(Uuid::from_u128(0xA));
+        let b = cg.get_or_create_agent_id(Uuid::from_u128(0xB));
+        let c = cg.get_or_create_agent_id(Uuid::from_u128(0xC));
+        cg.assign_span(a, &[], (0..3).into()); // 0..3
+        cg.assign_span(b, &[], (3..5).into()); // 3..5
+        cg.assign_span(c, &[2], (5..9).into()); // 5..9
+        cg.assign_span(a, &[4, 8], (9..11).into()); // 9..11
+        cg.assign_span(b, &[4], (11..12).into()); // 11..12
+        cg.assign_span(c, &[10, 11], (12..14).into()); // 12..14
+        cg
+    }
+
+    #[test]
+    fn corrupted_bytes_return_parse_error_instead_of_panicking() {
+        // merge_serialized_changes reads bytes from the network, so it must return a ParseError
+        // for malformed input rather than panic.
+        let source = branchy_cg();
+        let good_bytes = source.serialize_changes_since(&[]);
+        let partial_bytes = source.serialize_changes_since(&[4]);
+
+        // Merge into an empty graph, and into one which already has some of the changes (so the
+        // merge goes through the partially-known path).
+        let mut prefix = CausalGraph::new();
+        let a = prefix.get_or_create_agent_id(Uuid::from_u128(0xA));
+        let b = prefix.get_or_create_agent_id(Uuid::from_u128(0xB));
+        prefix.assign_span(a, &[], (0..3).into());
+        prefix.assign_span(b, &[], (3..5).into());
+
+        let mut found_an_error_case = false;
+        for bytes in [&good_bytes, &partial_bytes] {
+            for i in 0..=bytes.len() {
+                for &byte in &[0u8, 1, 2, 3, 4, 5, 6, 7, 8, 0x40, 0x7f, 0x80, 0xff] {
+                    let mut inserted = bytes.clone();
+                    inserted.splice(i..i, [byte]);
+                    let mut replaced = bytes.clone();
+                    if i < replaced.len() { replaced[i] = byte; }
+
+                    for corrupted in [&inserted, &replaced] {
+                        for dest in [&CausalGraph::new(), &prefix] {
+                            let result = std::panic::catch_unwind(|| {
+                                dest.clone().merge_serialized_changes(corrupted)
+                            });
+                            assert!(result.is_ok(), "merge_serialized_changes panicked at position {i} with byte {byte}: {corrupted:?}");
+
+                            if let Ok(Err(_)) = result {
+                                found_an_error_case = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(found_an_error_case);
     }
 }

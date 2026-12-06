@@ -53,12 +53,15 @@ impl<'a> BufReader<'a> {
             return Err(ParseError::InvalidLength);
         }
 
+        // Every assignment covers at least one version.
+        if len == 0 { return Err(ParseError::InvalidLength); }
+
         let entry = &mut map[inner_agent];
         let agent = entry.0;
 
-        // TODO: Error if this overflows.
-        let start = (entry.1 as isize + jump) as usize;
-        let end = start + len;
+        let start = usize::try_from(entry.1 as i128 + jump as i128)
+            .map_err(|_| ParseError::InvalidLength)?;
+        let end = start.checked_add(len).ok_or(ParseError::InvalidLength)?;
         entry.1 = end;
 
         Ok(Some(AgentSpan {
@@ -76,7 +79,7 @@ impl<'a> BufReader<'a> {
             let seq = self.next_usize()?; // Bleh. Skip me when root!
             if mapped_agent == 0 { break; } // Root.
 
-            let agent = agent_map[mapped_agent - 1].0;
+            let agent = agent_map.get(mapped_agent - 1).ok_or(ParseError::InvalidLength)?.0;
 
             let time = oplog.try_crdt_id_to_time((agent, seq))
                 .ok_or(ParseError::BaseVersionUnknown)?;
@@ -85,7 +88,7 @@ impl<'a> BufReader<'a> {
             if !has_more { break; }
         }
 
-        sort_frontier(&mut result);
+        sort_parents_checked(&mut result)?;
 
         self.expect_empty()?;
 
@@ -117,7 +120,7 @@ impl<'a> BufReader<'a> {
                     // Parents must be in the past.
                     return Err(ParseError::InvalidLength);
                 }
-                next_time - n
+                next_time.checked_sub(n).ok_or(ParseError::InvalidLength)?
             };
 
             parents.push(parent);
@@ -130,18 +133,20 @@ impl<'a> BufReader<'a> {
         // 1. The file is invalid. All local (non-foreign) changes should be in order).
         // or 2. We have foreign items - and they're not sorted based on the local versions.
         // This is fine and we should just re-sort.
-        sort_frontier(&mut parents);
+        sort_parents_checked(&mut parents)?;
 
         Ok(Frontier(parents))
     }
 
     fn next_history_entry(&mut self, oplog: &ListOpLog, next_time: LV, agent_map: &[(AgentId, usize)]) -> Result<GraphEntrySimple, ParseError> {
         let len = self.next_usize()?;
+        if len == 0 { return Err(ParseError::InvalidLength); }
+        let end = next_time.checked_add(len).ok_or(ParseError::InvalidLength)?;
         let parents = self.read_parents(oplog, next_time, agent_map)?;
 
         // Bleh its gross passing a &[Time] into here when we have a Frontier already.
         Ok(GraphEntrySimple {
-            span: (next_time..next_time + len).into(),
+            span: (next_time..end).into(),
             parents,
         })
     }
@@ -237,8 +242,9 @@ struct FileInfoData<'a> {
 
 /// Returns (mapped span, remainder).
 /// The returned remainder is *NOT MAPPED*. This allows this method to be called in a loop.
-fn history_entry_map_and_truncate(mut hist_entry: GraphEntrySimple, version_map: &RleVec<KVPair<DTRange>>) -> (GraphEntrySimple, Option<GraphEntrySimple>) {
-    let (map_entry, offset) = version_map.find_packed_with_offset(hist_entry.span.start);
+fn history_entry_map_and_truncate(mut hist_entry: GraphEntrySimple, version_map: &RleVec<KVPair<DTRange>>) -> Result<(GraphEntrySimple, Option<GraphEntrySimple>), ParseError> {
+    let (map_entry, offset) = version_map.find_with_offset(hist_entry.span.start)
+        .ok_or(ParseError::InvalidLength)?;
 
     let mut map_entry = map_entry.1;
     map_entry.truncate_keeping_right(offset);
@@ -256,15 +262,27 @@ fn history_entry_map_and_truncate(mut hist_entry: GraphEntrySimple, version_map:
     // const UNDERWATER_LAST: usize = ROOT_TIME - 1;
     for p in hist_entry.parents.0.iter_mut() {
         if *p >= UNDERWATER_START {
-            let (span, offset) = version_map.find_packed_with_offset(*p);
+            let (span, offset) = version_map.find_with_offset(*p)
+                .ok_or(ParseError::InvalidLength)?;
             *p = span.1.start + offset;
         }
     }
 
     // Parents can become unsorted here because they might not map cleanly. Thanks, fuzzer.
-    sort_frontier(&mut hist_entry.parents.0);
+    sort_parents_checked(&mut hist_entry.parents.0)?;
 
-    (hist_entry, remainder)
+    Ok((hist_entry, remainder))
+}
+
+/// Sorts parents read from a file, and rejects a list that names the same version twice. (This
+/// sorts directly rather than with sort_frontier, whose check debug-asserts there are no
+/// duplicates.)
+fn sort_parents_checked<const N: usize>(parents: &mut SmallVec<LV, N>) -> Result<(), ParseError> {
+    parents.sort_unstable();
+    if parents.windows(2).any(|w| w[0] == w[1]) {
+        return Err(ParseError::GenericInvalidData);
+    }
+    Ok(())
 }
 
 // I could just pass &mut last_cursor_pos to a flat read() function. Eh. Once again, generators
@@ -312,14 +330,20 @@ impl<'a> ReadPatchesIter<'a> {
         // dbg!(self.last_cursor_pos, diff);
         let raw_start = isize::wrapping_add(self.last_cursor_pos as isize, diff) as usize;
 
+        // Every operation covers at least one item.
+        if len == 0 { return Err(ParseError::InvalidLength); }
+
         let (start, raw_end) = match (tag, fwd) {
-            (Ins, true) => (raw_start, raw_start + len),
+            (Ins, true) => (raw_start, raw_start.checked_add(len).ok_or(ParseError::InvalidLength)?),
             (Ins, false) | (Del, true) => (raw_start, raw_start), // Weird symmetry!
-            (Del, false) => (raw_start - len, raw_start - len),
+            (Del, false) => {
+                let start = raw_start.checked_sub(len).ok_or(ParseError::InvalidLength)?;
+                (start, start)
+            },
         };
         // dbg!((raw_start, tag, fwd, len, start, raw_end));
 
-        let end = start + len;
+        let end = start.checked_add(len).ok_or(ParseError::InvalidLength)?;
 
         // dbg!(pos);
         self.last_cursor_pos = raw_end;
@@ -620,6 +644,11 @@ impl ListOpLog {
         #[cfg(feature = "lz4")] {
             _compressed_chunk_raw = if let Some(mut c) = reader.read_chunk_if_eq(ListChunkType::CompressedFieldsLZ4)? {
                 let uncompressed_len = c.next_usize()?;
+                // LZ4 can't expand data by more than 255x. Reject larger claims rather than
+                // allocating a buffer of whatever size the input names.
+                if uncompressed_len > c.0.len().saturating_mul(255) {
+                    return Err(ParseError::LZ4DecompressionError);
+                }
 
                 // The rest of the bytes contain lz4 compressed data.
                 let data = lz4_flex::decompress(c.0, uncompressed_len)
@@ -751,7 +780,7 @@ impl ListOpLog {
                             }
                         } else { None };
 
-                        assert!(max_len > 0);
+                        if max_len == 0 { return Err(ParseError::InvalidLength); }
                         n -= max_len;
 
                         let remainder = op.trim_ctx(max_len, &dummy_ctx);
@@ -838,6 +867,12 @@ impl ListOpLog {
                     // Optimization - don't bother with the filtering code above if loaded changes
                     // follow local changes. Most calls to this function load into an empty
                     // document, and this is the case.
+                    // The data must not reassign sequence numbers this agent already has.
+                    let client = &self.cg.agent_assignment.client_data[crdt_span.agent as usize];
+                    match client.lv_for_seq.find_sparse(crdt_span.seq_range.start).0 {
+                        Err(gap) if gap.end >= crdt_span.seq_range.end => {}
+                        _ => return Err(ParseError::GenericInvalidData),
+                    }
                     self.assign_time_to_crdt_span(next_assignment_time, crdt_span);
                     let len = crdt_span.len();
                     let timespan = (next_assignment_time..next_assignment_time+len).into();
@@ -876,10 +911,19 @@ impl ListOpLog {
 
                 loop {
                     let (mut mapped, remainder)
-                        = history_entry_map_and_truncate(entry, &version_map);
+                        = history_entry_map_and_truncate(entry, &version_map)?;
                     // dbg!(&mapped);
-                    mapped.parents.debug_check_sorted();
-                    assert!(mapped.span.start <= next_history_time);
+                    if mapped.span.start > next_history_time { return Err(ParseError::InvalidLength); }
+
+                    // Parents always come before their children, and must form a frontier (none
+                    // an ancestor of another). The graph assumes both.
+                    if mapped.parents.iter().any(|&p| p >= mapped.span.start) {
+                        return Err(ParseError::InvalidLength);
+                    }
+                    if mapped.parents.len() >= 2
+                        && self.cg.graph.find_dominators(mapped.parents.as_ref()) != mapped.parents {
+                        return Err(ParseError::GenericInvalidData);
+                    }
 
                     // We'll update merge parents even if nothing is merged.
                     // dbg!((&file_frontier, &mapped));

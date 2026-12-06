@@ -418,3 +418,72 @@ fn corrupted_bytes_return_parse_error_instead_of_panicking() {
     // mutation happening to still decode successfully).
     assert!(found_an_error_case);
 }
+
+/// Two agents editing concurrently, with a merge, so encodings have several agents, parents
+/// inside and outside a patch, and inserts and deletes in both directions. `full` false stops
+/// after the first two operations (LVs 0..13), as a base to apply patches to.
+fn branchy_oplog(full: bool) -> ListOpLog {
+    let mut oplog = ListOpLog::new();
+    let a = oplog.get_or_create_agent_id(Uuid::from_u128(0xA));
+    let b = oplog.get_or_create_agent_id(Uuid::from_u128(0xB));
+    oplog.add_insert_at(a, &[], 0, "hello there"); // 0..11
+    oplog.add_delete_at(a, &[10], 0..2); // 11..13
+    if full {
+        oplog.add_insert_at(b, &[10], 5, " cruel"); // 13..19
+        oplog.add_delete_at(b, &[18], 1..3); // 19..21
+        oplog.add_insert_at(a, &[12, 20], 0, "ab"); // 21..23
+        oplog.add_insert_at(b, &[22], 1, "x"); // 23
+    }
+    oplog
+}
+
+#[test]
+fn corrupted_patches_return_parse_error_instead_of_panicking() {
+    // Patches (encode_from a non-root version) name their start version and parents outside the
+    // patch by (agent, seq). Corrupting those must not panic either, whether the patch is loaded
+    // on its own or applied to a document which has its base.
+    let source = branchy_oplog(true);
+    let base = branchy_oplog(false);
+
+    let encodings = [
+        source.encode(&EncodeOptions::full().store_deleted_content(true)),
+        source.encode(&EncodeOptions::full().store_deleted_content(true).compress_content(true)),
+        source.encode_from(&EncodeOptions::patch(), &[12]),
+        source.encode_from(&EncodeOptions::patch().store_deleted_content(true), &[10]),
+    ];
+
+    let mut found_an_error_case = false;
+    for bytes in &encodings {
+        for i in 0..=bytes.len() {
+            for &byte in &[0u8, 1, 2, 3, 4, 5, 6, 7, 8, 0x40, 0x7f, 0x80, 0xff] {
+                let mut inserted = bytes.clone();
+                inserted.splice(i..i, [byte]);
+                let mut replaced = bytes.clone();
+                if i < replaced.len() { replaced[i] = byte; }
+
+                for corrupted in [&inserted, &replaced] {
+                    for ignore_crc in [false, true] {
+                        let opts = DecodeOptions { ignore_crc, ..DecodeOptions::default() };
+
+                        let result = std::panic::catch_unwind(|| ListOpLog::load_from_opts(corrupted, opts.clone()));
+                        assert!(result.is_ok(), "load_from panicked on bytes corrupted at position {i} with byte {byte}");
+                        if let Ok(Err(_)) = result { found_an_error_case = true; }
+
+                        let mut dest = base.clone();
+                        let result = std::panic::catch_unwind(move || {
+                            let r = dest.decode_and_add_opts(corrupted, opts);
+                            (dest, r)
+                        });
+                        assert!(result.is_ok(), "decode_and_add panicked on bytes corrupted at position {i} with byte {byte}");
+                        if let Ok((dest, Err(_))) = result {
+                            found_an_error_case = true;
+                            // A failed merge leaves the document as it was.
+                            assert_eq!(dest, base, "decode_and_add did not roll back after an error at position {i} with byte {byte}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(found_an_error_case);
+}
