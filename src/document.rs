@@ -26,9 +26,9 @@ use crate::muts::{MapMut, SetMut, TextMut};
 /// Diamond Types Extended uses deterministic conflict resolution that guarantees all peers
 /// converge to the same state:
 ///
-/// - **Maps**: Each key is an LWW (Last-Writer-Wins) register. Concurrent writes
-///   are resolved by `(lamport_timestamp, agent_id)` ordering - higher timestamp
-///   wins, with agent_id as tiebreaker. Use `get_conflicted()` to see losing values.
+/// - **Maps**: Each key is a register. Causally later writes supersede earlier
+///   ones. Among concurrent writes, the greatest (writer UUID, sequence) wins.
+///   Use [`MapRef::contributions`] to see the winner and its alternatives.
 ///
 /// - **Sets**: OR-Set (Observed-Remove) with add-wins semantics. If one peer adds
 ///   a value while another removes it concurrently, the add wins.
@@ -332,6 +332,21 @@ impl Document {
     /// dependencies arrive.
     pub fn merge_ops(&mut self, ops: crate::SerializedOpsOwned) -> Result<(), crate::encoding::parseerror::ParseError> {
         self.oplog.merge_ops_owned(ops).map(|_| ())
+    }
+
+    /// Merge owned operations and report the visible map registers whose current
+    /// contributions changed, once each, in (path, key) order. Retries report no changes.
+    ///
+    /// A concurrent losing write or a new write of the same value counts. If a
+    /// register selects a different nested map, its entry tells the caller to
+    /// read the newly visible subtree. Writes inside hidden maps are omitted.
+    /// Editing the contents of a text or set does not assign its parent register.
+    pub fn merge_ops_with_changes(
+        &mut self,
+        ops: SerializedOpsOwned,
+    ) -> Result<Vec<crate::MapChange>, crate::ParseError> {
+        let incoming = self.oplog.merge_ops_owned(ops)?;
+        Ok(self.oplog.changed_map_keys(incoming))
     }
 
     /// Merge operations from another peer (borrowed version).

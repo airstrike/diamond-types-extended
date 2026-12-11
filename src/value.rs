@@ -21,6 +21,24 @@ use smartstring::alias::String as SmartString;
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct CrdtId(pub(crate) LV);
 
+/// A register whose current contributions changed during a merge.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub struct MapChange {
+    /// Keys leading from the root to the visible map. Empty for the root itself.
+    pub path: Vec<String>,
+    /// Register within that map.
+    pub key: String,
+}
+
+/// A map register write with the same author and sequence on every replica.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct Contribution {
+    /// Writer UUID and sequence of the original write.
+    pub version: crate::RemoteVersion,
+    /// Written value. Handles to nested CRDTs belong to the reading document.
+    pub value: Value,
+}
+
 impl CrdtId {
     /// Get the internal LV (for debugging/testing).
     #[doc(hidden)]

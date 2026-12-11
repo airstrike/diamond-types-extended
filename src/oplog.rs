@@ -561,6 +561,39 @@ impl OpLog {
 }
 
 impl OpLog {
+    pub(crate) fn changed_map_keys(&self, incoming: DTRange) -> Vec<crate::MapChange> {
+        // map_index contains exactly the causal maxima for each register. At
+        // least one new maximum survives for each register changed by this merge.
+        let mut changes = BTreeSet::new();
+        for (_, (map, key)) in self.map_index.range(incoming) {
+            if let Some(path) = self.visible_map_path(*map) {
+                changes.insert(crate::MapChange { path, key: key.to_string() });
+            }
+        }
+        changes.into_iter().collect()
+    }
+
+    fn visible_map_path(&self, mut map: LV) -> Option<Vec<String>> {
+        let mut path = Vec::new();
+        while map != ROOT_CRDT_ID {
+            // A nested map's ID is the write that created it. Every ancestor
+            // has to be the winning value in its own parent register.
+            let parent_key = self.map_index.get(&map)?;
+            let parent = parent_key.0;
+            let register = self.map_keys.get(parent_key)?;
+            let (winner, _) = self.tie_break_mv(register);
+            if register.ops[winner] != (map, CreateValue::NewCRDT(CRDTKind::Map))
+                || (parent != ROOT_CRDT_ID && parent >= map)
+            {
+                return None;
+            }
+            path.push(parent_key.1.to_string());
+            map = parent;
+        }
+        path.reverse();
+        Some(path)
+    }
+
     fn crdt_name_to_remote(&self, crdt: LVKey) -> RemoteVersion {
         if crdt == ROOT_CRDT_ID {
             RemoteVersion(Uuid::nil(), 0)

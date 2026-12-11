@@ -5,9 +5,11 @@
 
 
 
+use std::collections::BTreeSet;
+
 use crate::branch::btree_range_for_crdt;
-use crate::value::{Conflicted, CrdtId, Value};
-use crate::{OpLog, Primitive, ROOT_CRDT_ID, LV};
+use crate::value::{Conflicted, Contribution, CrdtId, Value};
+use crate::{OpLog, Primitive, RegisterValue, RemoteVersion, ROOT_CRDT_ID, LV, ValPair};
 
 /// Read-only reference to a Map CRDT.
 ///
@@ -53,6 +55,54 @@ impl<'a> MapRef<'a> {
             value: state.value.into(),
             conflicts: state.conflicts_with.into_iter().map(|rv| rv.into()).collect(),
         })
+    }
+
+    /// Read the winner and all concurrent alternatives, with their original
+    /// writer UUIDs and sequences. Conflicts follow descending tie-break order.
+    pub fn contributions(&self, key: &str) -> Option<Conflicted<Contribution>> {
+        self.contributions_excluding(key, &[])
+    }
+
+    /// Resolve a register as if the listed writes had been retracted. An
+    /// excluded write can reveal a causally earlier write. An unknown ID has
+    /// no effect until its write arrives. Returns `None` if no write remains.
+    ///
+    /// This only reads the register. A caller implementing undo can replicate
+    /// the exclusion separately, and remove it on redo. Re-evaluate this read
+    /// when the register or the set of excluded IDs changes.
+    pub fn contributions_excluding(
+        &self,
+        key: &str,
+        excluded: &[RemoteVersion],
+    ) -> Option<Conflicted<Contribution>> {
+        let register = self.oplog.map_keys.get(&(self.crdt_id, key.into()))?;
+        let agents = &self.oplog.cg.agent_assignment;
+        let excluded: BTreeSet<_> = excluded.iter()
+            .filter_map(|&version| agents.try_remote_to_local_version(version).ok())
+            .collect();
+        if excluded.is_empty() || register.supremum.iter().all(|&idx| !excluded.contains(&register.ops[idx].0)) {
+            return self.rank_contributions(register.supremum.iter().map(|&idx| &register.ops[idx]));
+        }
+        let remaining = register.ops.iter().map(|(version, _)| *version)
+            .filter(|version| !excluded.contains(version))
+            .collect::<Vec<_>>();
+        let maxima = self.oplog.cg.graph.find_dominators(&remaining);
+        let mut maxima = maxima.iter().copied().peekable();
+        self.rank_contributions(register.ops.iter().filter(|(version, _)| maxima.next_if_eq(version).is_some()))
+    }
+
+    fn rank_contributions<'b>(
+        &self,
+        writes: impl Iterator<Item = &'b ValPair>,
+    ) -> Option<Conflicted<Contribution>> {
+        let agents = &self.oplog.cg.agent_assignment;
+        let mut writes: Vec<_> = writes.collect();
+        writes.sort_unstable_by(|a, b| agents.tie_break_versions(b.0, a.0));
+        let mut ranked = writes.into_iter().map(|write| Contribution {
+            version: agents.local_to_remote_version(write.0),
+            value: RegisterValue::from(write).into(),
+        });
+        Some(Conflicted { value: ranked.next()?, conflicts: ranked.collect() })
     }
 
     /// Check if a key exists.
