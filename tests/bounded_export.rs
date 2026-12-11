@@ -185,3 +185,34 @@ fn text_runs_can_be_cut_between_unicode_characters_and_set_removals_keep_their_t
     assert!(reader.root().get_set("tags").unwrap().contains_str("again"));
     assert_eq!(reader.checkout(), source.checkout());
 }
+
+#[test]
+fn dependent_ranges_on_either_side_of_a_known_branch_export_in_causal_order() {
+    let mut sender = Document::new();
+    let a = sender.create_agent(Uuid::from_u128(10));
+    sender.writer(a).set(&[], "root", true);
+    let mut receiver = Document::new();
+    sync(&sender, &mut receiver);
+
+    sender.writer(a).set(&[], "first", 1i64);
+    let b = receiver.create_agent(Uuid::from_u128(20));
+    receiver.writer(b).set(&[], "branch", true);
+    sync(&receiver, &mut sender);
+    sender.writer(a).set(&[], "after both", 2i64);
+
+    let known = receiver.remote_version();
+    let tip = sender.remote_version();
+    let expected = sender.checkout();
+    let catch_up = wire(sender.ops_since_remote(&known));
+    sender.writer(a).set(&[], "later", true);
+    let bounded = wire(sender.ops_between_remote(&known, &tip).unwrap());
+    let base = wire(receiver.ops_since_remote(&Default::default()));
+    for frame in [catch_up, bounded] {
+        let mut reader = Document::new();
+        reader.merge_ops(base.clone()).unwrap();
+        reader.merge_ops(frame.clone()).unwrap();
+        assert_eq!(reader.checkout(), expected);
+        assert_eq!(reader.remote_version(), tip);
+        assert!(reader.merge_ops_with_changes(frame).unwrap().is_empty());
+    }
+}

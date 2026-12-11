@@ -614,7 +614,7 @@ impl OpLog {
     // }
 
     pub fn ops_since(&self, since_frontier: &[LV]) -> SerializedOps<'_> {
-        self.ops_in_ranges(&self.cg.diff_since_rev(since_frontier), true)
+        self.ops_in_ranges(&self.cg.diff_since(since_frontier), true)
     }
 
     pub(crate) fn ops_between(&self, base: &[LV], end: &[LV]) -> Result<SerializedOps<'_>, ParseError> {
