@@ -18,6 +18,8 @@ pub enum ParseError {
     UnsupportedProtocolVersion,
     DocIdMismatch,
     BaseVersionUnknown,
+    /// A bounded export's end does not include its entire base.
+    BaseOutsideFrontier,
     UnknownChunk,
     LZ4DecoderNeeded,
     LZ4DecompressionError, // I'd wrap it but lz4_flex errors don't implement any traits

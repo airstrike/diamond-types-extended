@@ -614,32 +614,48 @@ impl OpLog {
     // }
 
     pub fn ops_since(&self, since_frontier: &[LV]) -> SerializedOps<'_> {
+        self.ops_in_ranges(&self.cg.diff_since_rev(since_frontier), true)
+    }
+
+    pub(crate) fn ops_between(&self, base: &[LV], end: &[LV]) -> Result<SerializedOps<'_>, ParseError> {
+        let (outside_end, incoming) = self.cg.graph.diff(base, end);
+        if !outside_end.is_empty() {
+            return Err(ParseError::BaseOutsideFrontier);
+        }
+        Ok(self.ops_in_ranges(&incoming, end == self.cg.version.as_ref()))
+    }
+
+    fn ops_in_ranges(&self, ranges: &[DTRange], at_tip: bool) -> SerializedOps<'_> {
         // Use WriteMap::new() to ensure all agent definitions are explicitly included.
         // Using with_capacity_from() would pre-populate with local agents, causing
         // the serializer to omit agent definitions and break cross-peer merges.
         let mut write_map = WriteMap::new();
 
-        let diff_rev = self.cg.diff_since_rev(since_frontier);
-        // let bump = Bump::new();
-        // let mut result = bumpalo::collections::Vec::new_in(&bump);
         let mut cg_changes = Vec::new();
         let mut text_crdts_to_send = BTreeSet::new();
         let mut map_crdts_to_send = BTreeSet::new();
         let mut set_crdts_to_send = BTreeSet::new();
-        for range_rev in diff_rev.iter() {
-            let iter = self.cg.iter_range(*range_rev);
+        // The live indexes only retain current map/text heads. A historical
+        // range can contain an overwritten register or part of an older text
+        // run. In that case select from the retained histories below.
+        if !at_tip && !ranges.is_empty() {
+            map_crdts_to_send.extend(self.map_keys.keys().map(|(map, key)| (*map, key)));
+            text_crdts_to_send.extend(self.texts.keys().copied());
+        }
+        for &range in ranges {
+            let iter = self.cg.iter_range(range);
             write_cg_entry_iter(&mut cg_changes, iter, &mut write_map, &self.cg);
 
-            for (_, text_crdt) in self.text_index.range(*range_rev) {
-                text_crdts_to_send.insert(*text_crdt);
+            if at_tip {
+                for (_, text_crdt) in self.text_index.range(range) {
+                    text_crdts_to_send.insert(*text_crdt);
+                }
+                for (_, (map_crdt, key)) in self.map_index.range(range) {
+                    map_crdts_to_send.insert((*map_crdt, key));
+                }
             }
 
-            for (_, (map_crdt, key)) in self.map_index.range(*range_rev) {
-                // dbg!(map_crdt, key);
-                map_crdts_to_send.insert((*map_crdt, key));
-            }
-
-            for (_, set_crdt) in self.set_index.range(*range_rev) {
+            for (_, set_crdt) in self.set_index.range(range) {
                 set_crdts_to_send.insert(*set_crdt);
             }
         }
@@ -650,7 +666,7 @@ impl OpLog {
             let crdt_name = self.crdt_name_to_remote(crdt);
             let entry = self.map_keys.get(&(crdt, key.clone()))
                 .unwrap();
-            for r in diff_rev.iter() {
+            for r in ranges {
                 // Find all the unknown ops.
                 // TODO: Add a flag to trim this to only the most recent ops.
                 let start_idx = entry.ops
@@ -675,7 +691,7 @@ impl OpLog {
         for crdt in text_crdts_to_send {
             let crdt_name = self.crdt_name_to_remote(crdt);
             let info = &self.texts[&crdt];
-            for r in diff_rev.iter() {
+            for r in ranges {
                 for KVPair(lv, op) in info.ops.iter_range_ctx(*r, &info.ctx) {
                     let op_end = lv + op.len();
 
@@ -731,7 +747,7 @@ impl OpLog {
         for crdt in set_crdts_to_send {
             let crdt_name = self.crdt_name_to_remote(crdt);
             let info = &self.sets[&crdt];
-            for r in diff_rev.iter() {
+            for r in ranges {
                 for (lv, op) in info.ops_in_range(r.start, r.end) {
                     let rv = self.cg.agent_assignment.local_to_remote_version(*lv);
                     // Convert StoredSetOp to SerializedSetOp
