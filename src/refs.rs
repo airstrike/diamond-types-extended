@@ -223,6 +223,37 @@ impl<'a> TextRef<'a> {
         self.oplog.checkout_text(self.crdt_id).to_string()
     }
 
+    /// Visible Unicode scalars in sequence order, each named by its original
+    /// insertion. The IDs survive concurrent edits and serialization across replicas.
+    pub fn identified_chars(&self) -> Vec<(crate::RemoteVersion, char)> {
+        use crate::list::operation::ListOpKind;
+
+        let info = &self.oplog.texts[&self.crdt_id];
+        let cg = &self.oplog.cg;
+        let mut chars = Vec::new();
+        for (versions, op) in info.iter_xf_operations(cg) {
+            let Some(op) = op else { continue };
+            let range = op.loc.span.start..op.loc.span.end;
+            match op.kind {
+                ListOpKind::Ins => {
+                    let text = op.content.as_deref().expect("insertions carry their text");
+                    let inserted = (versions.start..versions.end)
+                        .zip(text.chars())
+                        .map(|(lv, ch)| (cg.agent_assignment.local_to_remote_version(lv), ch));
+                    let start = range.start;
+                    chars.splice(start..start, inserted);
+                    if !op.loc.fwd {
+                        chars[range].reverse();
+                    }
+                }
+                ListOpKind::Del => {
+                    chars.drain(range);
+                }
+            }
+        }
+        chars
+    }
+
     /// Get a slice of the text as a String.
     ///
     /// Range is in Unicode characters (not bytes). This is more efficient than
