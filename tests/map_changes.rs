@@ -147,6 +147,61 @@ fn contributions_name_each_concurrent_writer() {
 }
 
 #[test]
+fn an_exact_write_survives_supersession_coalescing_and_snapshot_reload() {
+    let mut source = Document::new();
+    let a = Uuid::from_u128(1);
+    let author = source.create_agent(a);
+    source.writer(author).create_map(&[], "deck");
+    source.writer(author).create_map(&[], "other");
+    source.writer(author).set(&["deck"], "color", "red");
+    let red = source.remote_version()[0];
+    source.writer(author).set(&["other"], "color", "amber");
+    source.writer(author).set(&["deck"], "stroke", true);
+    source.writer(author).set(&["deck"], "color", "blue");
+
+    let mut receiver = Document::new();
+    let b = Uuid::from_u128(2);
+    let colleague = receiver.create_agent(b);
+    for _ in 0..=red.1 {
+        receiver.writer(colleague).set(&[], "unrelated", false);
+    }
+    sync(&source, &mut receiver);
+    let bytes = postcard::to_allocvec(&receiver.ops_since(&Frontier::root())).unwrap();
+    let mut cold = Document::new();
+    cold.merge_ops(postcard::from_bytes(&bytes).unwrap())
+        .unwrap();
+    for peer in [&receiver, &cold] {
+        let deck = peer.root().get_map("deck").unwrap();
+        let current = deck.contributions("color").unwrap();
+        assert_eq!(current.value.value.as_str(), Some("blue"));
+        assert!(current.conflicts.is_empty());
+        let exact = deck.contribution_at("color", red).unwrap();
+        assert_eq!(exact.version, red);
+        assert_eq!(exact.value.as_str(), Some("red"));
+        assert!(deck.contribution_at("stroke", red).is_none());
+        assert!(
+            peer.root()
+                .get_map("other")
+                .unwrap()
+                .contribution_at("color", red)
+                .is_none()
+        );
+        assert!(
+            deck.contribution_at("color", RemoteVersion(b, red.1))
+                .is_none()
+        );
+        assert!(
+            deck.contribution_at("color", RemoteVersion(Uuid::from_u128(3), red.1))
+                .is_none()
+        );
+        assert!(
+            deck.contribution_at("color", RemoteVersion(a, u64::MAX))
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn a_replicated_exclusion_preserves_delayed_contributions_and_redo() {
     let mut seed = Document::new();
     let seed_agent = seed.create_agent(Uuid::from_u128(1));

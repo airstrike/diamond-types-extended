@@ -63,6 +63,19 @@ impl<'a> MapRef<'a> {
         self.contributions_excluding(key, &[])
     }
 
+    /// Read the original write of this register, including a superseded
+    /// value. Returns `None` if the writer/sequence is unknown or belongs to
+    /// another map, key, or operation.
+    pub fn contribution_at(&self, key: &str, version: RemoteVersion) -> Option<Contribution> {
+        let register = self.oplog.map_keys.get(&(self.crdt_id, key.into()))?;
+        let local = self.oplog.cg.agent_assignment.try_remote_to_local_version(version).ok()?;
+        let index = register.ops.binary_search_by_key(&local, |(write, _)| *write).ok()?;
+        Some(Contribution {
+            version,
+            value: RegisterValue::from(&register.ops[index]).into(),
+        })
+    }
+
     /// Resolve a register as if the listed writes had been retracted. An
     /// excluded write can reveal a causally earlier write. An unknown ID has
     /// no effect until its write arrives. Returns `None` if no write remains.
