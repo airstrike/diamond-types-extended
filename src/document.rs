@@ -334,8 +334,8 @@ impl Document {
         base: &[crate::RemoteVersion],
         end: &[crate::RemoteVersion],
     ) -> Result<crate::SerializedOps<'_>, crate::ParseError> {
-        let base = self.resolve_heads(base)?;
-        let end = self.resolve_heads(end)?;
+        let base = self.oplog.cg.resolve_heads(base)?;
+        let end = self.oplog.cg.resolve_heads(end)?;
         self.oplog.ops_between(base.as_ref(), end.as_ref())
     }
 
@@ -346,22 +346,11 @@ impl Document {
         frontier: &[crate::RemoteVersion],
         version: crate::RemoteVersion,
     ) -> Result<bool, crate::ParseError> {
-        let frontier = self.resolve_heads(frontier)?;
+        let frontier = self.oplog.cg.resolve_heads(frontier)?;
         let cg = &self.oplog.cg;
         let version = cg.agent_assignment.try_remote_to_local_version(version)
             .map_err(crate::ParseError::InvalidRemoteID)?;
         Ok(cg.graph.frontier_contains_version(frontier.as_ref(), version))
-    }
-
-    fn resolve_heads(&self, heads: &[crate::RemoteVersion]) -> Result<Frontier, crate::ParseError> {
-        let cg = &self.oplog.cg;
-        let mut versions = heads.iter()
-            .map(|&head| cg.agent_assignment.try_remote_to_local_version(head))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(crate::ParseError::InvalidRemoteID)?;
-        versions.sort_unstable();
-        versions.dedup();
-        Ok(cg.graph.find_dominators(&versions))
     }
 
     /// Merge operations from another peer (owned version).

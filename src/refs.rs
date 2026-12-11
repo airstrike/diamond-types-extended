@@ -63,6 +63,32 @@ impl<'a> MapRef<'a> {
         self.contributions_excluding(key, &[])
     }
 
+    /// All writes to this map's register after the portable causal cut, including
+    /// equal values, superseded writes, and concurrent alternatives. Writes follow
+    /// causal application order. The order of concurrent writes is replica-local.
+    ///
+    /// An empty cut starts at the root. An unknown head returns an error even
+    /// when the key is absent. Duplicate and ancestral heads are accepted.
+    pub fn contributions_since(
+        &self,
+        key: &str,
+        prior: &[RemoteVersion],
+    ) -> Result<Vec<Contribution>, crate::ParseError> {
+        let cg = &self.oplog.cg;
+        let prior = cg.resolve_heads(prior)?;
+        let Some(register) = self.oplog.map_keys.get(&(self.crdt_id, key.into())) else {
+            return Ok(Vec::new());
+        };
+        let mut writes = Vec::new();
+        for range in cg.diff_since(prior.as_ref()) {
+            writes.extend(register.writes_in(range).map(|write| Contribution {
+                version: cg.agent_assignment.local_to_remote_version(write.0),
+                value: RegisterValue::from(write).into(),
+            }));
+        }
+        Ok(writes)
+    }
+
     /// Read the original write of this register, including a superseded
     /// value. Returns `None` if the writer/sequence is unknown or belongs to
     /// another map, key, or operation.

@@ -339,6 +339,16 @@ impl CausalGraph {
         self.iter_range((0..self.len()).into())
     }
 
+    pub(crate) fn resolve_heads(&self, heads: &[crate::RemoteVersion]) -> Result<Frontier, crate::ParseError> {
+        let mut versions = heads.iter()
+            .map(|&head| self.agent_assignment.try_remote_to_local_version(head))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(crate::ParseError::InvalidRemoteID)?;
+        versions.sort_unstable();
+        versions.dedup();
+        Ok(self.graph.find_dominators(&versions))
+    }
+
     pub fn diff_since(&self, frontier: &[LV]) -> SmallVec<DTRange, 4> {
         let mut result = self.diff_since_rev(frontier);
         result.reverse();

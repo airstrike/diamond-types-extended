@@ -39,6 +39,13 @@ impl From<&ValPair> for RegisterValue {
     }
 }
 
+impl RegisterInfo {
+    pub(crate) fn writes_in(&self, range: DTRange) -> impl Iterator<Item = &ValPair> {
+        let start = self.ops.partition_point(|(version, _)| *version < range.start);
+        self.ops[start..].iter().take_while(move |(version, _)| *version < range.end)
+    }
+}
+
 impl OpLog {
     pub(crate) fn dbg_check(&self, deep: bool) {
         self.cg.dbg_check(deep);
@@ -667,16 +674,7 @@ impl OpLog {
             let entry = self.map_keys.get(&(crdt, key.clone()))
                 .unwrap();
             for r in ranges {
-                // Find all the unknown ops.
-                // TODO: Add a flag to trim this to only the most recent ops.
-                let start_idx = entry.ops
-                    .binary_search_by_key(&r.start, |e| e.0)
-                    .unwrap_or_else(|idx| idx);
-
-                for pair in &entry.ops[start_idx..] {
-                    if pair.0 >= r.end { break; }
-
-                    // dbg!(pair);
+                for pair in entry.writes_in(*r) {
                     let rv = self.cg.agent_assignment.local_to_remote_version(pair.0);
                     map_ops.push((crdt_name, rv, key.as_str(), pair.1.clone()));
                 }
