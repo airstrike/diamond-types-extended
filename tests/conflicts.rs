@@ -156,3 +156,64 @@ fn test_nested_crdt_conflict() {
     // The winning nested map should exist and have consistent content
     assert!(nested_a.is_some() || nested_b.is_some());
 }
+
+#[test]
+fn historical_writer_reads_follow_each_authors_transaction_across_cold_and_coalesced_merges() {
+    use diamond_types_extended::{Contribution, RemoteFrontier, RemoteVersion};
+    let mut master = Document::new();
+    let alice = master.create_agent(Uuid::from_u128(10));
+    master.writer(alice).root_create_map("deck");
+    let empty = master.remote_version().as_slice()[0];
+    let mut peer = Document::new();
+    peer.merge_ops(master.ops_since_remote(&RemoteFrontier::new()).into_owned())
+        .unwrap();
+    let bob = peer.create_agent(Uuid::from_u128(20));
+    peer.writer(bob).set(&["deck"], "open", 91i64);
+    let foreign = peer.remote_version()[0];
+    master.writer(alice).set(&["deck"], "open", 1i64);
+    let first = master.remote_version()[0];
+    master.writer(alice).set(&["deck"], "first intent", true);
+    let first_intent = master.remote_version()[0];
+    master.writer(alice).set(&["deck"], "close", "one");
+    let first_close = master.remote_version()[0];
+    master
+        .merge_ops(peer.ops_since_remote(&RemoteFrontier::new()).into_owned())
+        .unwrap();
+    master.writer(alice).set(&["deck"], "open", 2i64);
+    let second = master.remote_version()[0];
+    master.writer(alice).set(&["deck"], "second intent", true);
+    let second_intent = master.remote_version()[0];
+    master.writer(alice).set(&["deck"], "close", "two");
+    let close = master.remote_version()[0];
+    peer.merge_ops(master.ops_since_remote(&peer.remote_version()).into_owned())
+        .unwrap();
+    let mut cold = Document::new();
+    cold.merge_ops(master.ops_since_remote(&RemoteFrontier::new()).into_owned())
+        .unwrap();
+    for doc in [&master, &peer, &cold] {
+        let map = doc.get_map(&["deck"]).unwrap();
+        let last = |key, at| {
+            map.last_authored_at(key, at)
+                .map(|v: Contribution| v.version)
+        };
+        assert_eq!(last("open", empty), None);
+        assert_eq!(last("open", first), Some(first));
+        assert_eq!(last("open", first_intent), Some(first));
+        assert_eq!(last("close", first_intent), None);
+        assert_eq!(last("close", first_close), Some(first_close));
+        assert_eq!(last("open", second_intent), Some(second));
+        assert_eq!(last("close", second_intent), Some(first_close));
+        assert_eq!(last("close", close), Some(close));
+        assert_eq!(last("open", foreign), Some(foreign));
+        assert_eq!(last("close", foreign), None);
+        assert_eq!(last("open", RemoteVersion(Uuid::from_u128(99), 0)), None);
+        assert_eq!(last("missing", close), None);
+        assert_eq!(
+            map.last_authored_at("open", first_intent)
+                .unwrap()
+                .value
+                .as_int(),
+            Some(1)
+        );
+    }
+}

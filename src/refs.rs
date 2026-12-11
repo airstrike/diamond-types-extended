@@ -76,6 +76,29 @@ impl<'a> MapRef<'a> {
         })
     }
 
+    /// The last write to `key` by `at`'s writer in the causal history ending
+    /// at `at` (inclusive). A write by another author does not supersede it.
+    /// Returns `None` for an unknown version or if that author had no such write.
+    ///
+    /// Binary-searches this register's writes at the cut, then scans back over
+    /// any intervening foreign or concurrent writes. A single-writer register
+    /// normally needs just the last candidate.
+    pub fn last_authored_at(&self, key: &str, at: RemoteVersion) -> Option<Contribution> {
+        let register = self.oplog.map_keys.get(&(self.crdt_id, key.into()))?;
+        let cg = &self.oplog.cg;
+        let cut = cg.agent_assignment.try_remote_to_local_version(at).ok()?;
+        let end = register.ops.partition_point(|(lv, _)| *lv <= cut);
+        register.ops[..end].iter().rev().find_map(|write| {
+            let version = cg.agent_assignment.local_to_remote_version(write.0);
+            (version.0 == at.0 && cg.graph.frontier_contains_version(&[cut], write.0)).then(|| {
+                Contribution {
+                    version,
+                    value: RegisterValue::from(write).into(),
+                }
+            })
+        })
+    }
+
     /// Resolve a register as if the listed writes had been retracted. An
     /// excluded write can reveal a causally earlier write. An unknown ID has
     /// no effect until its write arrives. Returns `None` if no write remains.
