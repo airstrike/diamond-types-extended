@@ -11,6 +11,11 @@ use crate::branch::btree_range_for_crdt;
 use crate::value::{Conflicted, Contribution, CrdtId, Value};
 use crate::{OpLog, Primitive, RegisterValue, RemoteVersion, ROOT_CRDT_ID, LV, ValPair};
 
+#[cfg(test)]
+thread_local! {
+    static PREFIX_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Read-only reference to a Map CRDT.
 ///
 /// Maps are key-value containers where each key maps to an LWW Register.
@@ -175,6 +180,17 @@ impl<'a> MapRef<'a> {
     /// Get all keys in this map.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         btree_range_for_crdt(&self.oplog.map_keys, self.crdt_id)
+            .map(|((_, key), _)| key.as_str())
+    }
+
+    /// Visits the matching keys in order, starting at the first possible match.
+    /// An empty prefix selects every key in this map.
+    pub fn keys_with_prefix<'b>(&'b self, prefix: &'b str) -> impl Iterator<Item = &'b str> {
+        let entries = self.oplog.map_keys.range((self.crdt_id, prefix.into())..);
+        #[cfg(test)]
+        let entries = entries.inspect(|_| PREFIX_VISITS.set(PREFIX_VISITS.get() + 1));
+        entries
+            .take_while(move |((map, key), _)| *map == self.crdt_id && key.starts_with(prefix))
             .map(|((_, key), _)| key.as_str())
     }
 
@@ -457,6 +473,25 @@ impl<'a> RegisterRef<'a> {
 mod tests {
     use uuid::Uuid;
     use crate::Document;
+
+    #[test]
+    fn prefix_lookup_visits_only_matches_and_the_first_key_beyond_them() {
+        let mut doc = Document::new();
+        let agent = doc.create_agent(Uuid::from_u128(1));
+        for n in 0..256 {
+            doc.writer(agent).root_set(&format!("a/{n}"), 1_i64);
+            doc.writer(agent).root_set(&format!("z/{n}"), 1_i64);
+        }
+        doc.writer(agent).root_set("box/c/1", 1_i64);
+        doc.writer(agent).root_set("box/c/2", 2_i64);
+        let root = doc.root();
+        super::PREFIX_VISITS.set(0);
+        assert_eq!(root.keys_with_prefix("box/c/").count(), 2);
+        assert_eq!(super::PREFIX_VISITS.get(), 3);
+        super::PREFIX_VISITS.set(0);
+        assert_eq!(root.keys_with_prefix("missing/").count(), 0);
+        assert_eq!(super::PREFIX_VISITS.get(), 1);
+    }
 
     #[test]
     fn test_map_ref_basic() {
