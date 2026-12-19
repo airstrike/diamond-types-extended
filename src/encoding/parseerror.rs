@@ -42,6 +42,8 @@ pub enum ParseError {
     InvalidRemoteID(VersionConversionError),
     InvalidVarInt,
     InvalidContent,
+    /// One writer and sequence was supplied with incompatible parents or operations.
+    ConflictingOperation,
 
     GenericInvalidData,
 

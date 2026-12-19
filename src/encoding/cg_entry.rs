@@ -193,15 +193,23 @@ pub(crate) fn read_cg_entry_into_cg_nonoverlapping(reader: &mut BufParser, persi
 }
 
 pub(crate) fn read_cg_entry_into_cg(reader: &mut BufParser, persist: bool, cg: &mut CausalGraph, read_map: &mut ReadMap) -> Result<DTRange, ParseError> {
-    let mut next_file_lv = read_map.len();
-    let (parents, span) = read_raw(reader, persist, &mut cg.agent_assignment, next_file_lv, read_map)?;
+    let (parents, span) = read_raw(
+        reader, persist, &mut cg.agent_assignment, read_map.len(), read_map,
+    )?;
     check_parents_are_frontier(cg, &parents)?;
-    // dbg!((&parents, span));
+    Ok(append_entry(cg, parents, span, persist.then_some(read_map)))
+}
 
-    // Save it into the causal graph, and update
+fn append_entry(
+    cg: &mut CausalGraph,
+    parents: Frontier,
+    span: AgentSpan,
+    file: Option<&mut ReadMap>,
+) -> DTRange {
     let merged_span = cg.merge_and_assign(parents.as_ref(), span);
 
-    if persist {
+    if let Some(read_map) = file {
+        let mut next_file_lv = read_map.len();
         if merged_span.len() == span.len() {
             // This is the normal case. We read the entire entry.
             read_map.txn_map.push(KVPair(next_file_lv, merged_span));
@@ -220,7 +228,7 @@ pub(crate) fn read_cg_entry_into_cg(reader: &mut BufParser, persist: bool, cg: &
         }
     }
 
-    Ok(merged_span)
+    merged_span
 }
 
 pub(crate) fn write_cg_entry_iter<I: Iterator<Item=CGEntry>, R: ExtendFromSlice>(result: &mut R, iter: I, write_map: &mut WriteMap, cg: &CausalGraph) {
@@ -232,6 +240,46 @@ pub(crate) fn write_cg_entry_iter<I: Iterator<Item=CGEntry>, R: ExtendFromSlice>
 }
 
 impl CausalGraph {
+    /// Check a complete export before merge can discard a repeated run's parents.
+    pub(crate) fn from_checkpoint(bytes: &[u8]) -> Result<Self, ParseError> {
+        let mut graph = Self::new();
+        let mut file = ReadMap::new();
+        let mut input = BufParser(bytes);
+        while !input.is_empty() {
+            let offset = file.len();
+            let (parents, span) = read_raw(
+                &mut input, true, &mut graph.agent_assignment, offset, &mut file,
+            )?;
+            check_parents_are_frontier(&graph, &parents)?;
+            offset
+                .checked_add(span.len())
+                .ok_or(ParseError::InvalidLength)?;
+            let client = &graph.agent_assignment.client_data[span.agent as usize];
+            if client.name.is_nil() {
+                return Err(ParseError::GenericInvalidData);
+            }
+
+            // A run is a chain. Every overlap must be a prefix, including when
+            // an earlier delivery split the chain around concurrent operations.
+            let mut next = span.seq_range.start;
+            let mut expected = parents.clone();
+            for KVPair(seq, versions) in client.lv_for_seq.iter_range(span.seq_range) {
+                if seq != next {
+                    return Err(ParseError::ConflictingOperation);
+                }
+                for entry in graph.graph.iter_range(versions) {
+                    if entry.parents != expected {
+                        return Err(ParseError::ConflictingOperation);
+                    }
+                    expected = Frontier::new_1(entry.span.last());
+                }
+                next += versions.len();
+            }
+            append_entry(&mut graph, parents, span, Some(&mut file));
+        }
+        Ok(graph)
+    }
+
     // TODO: Consider making a variant of this function which takes a to_version as well. Currently
     // this just serializes everything from frontier -> current version.
     pub fn serialize_changes_since(&self, frontier: &[LV]) -> Vec<u8> {

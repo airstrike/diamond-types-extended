@@ -85,6 +85,7 @@ use crate::textinfo::TextInfo;
 // ============ New Diamond Types Extended Public API ============
 mod value;
 mod document;
+mod inclusion;
 mod refs;
 mod muts;
 
